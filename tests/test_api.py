@@ -8,9 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_mod
+from app.listen_diag import ListenDiagError
 from tests.fakeproc import FakeProc, tcp_row
 
 CLOSE_WAIT = "08"
+LISTEN = "0A"
 
 
 @pytest.fixture()
@@ -65,6 +67,21 @@ class FakeSampleHandler:
         if url.endswith("/exit-during-inspection/release"):
             self.release_count += 1
             return _Resp({"released": True})
+        if url.endswith("/scenarios/listen-queue/setup"):
+            params = kwargs.get("params", {})
+            port = 9100
+            return _Resp(
+                {
+                    "scenario": "listen-queue",
+                    "representative_pid": 920,
+                    "backup_pid": 921,
+                    "listen_port": port,
+                    "backlog": params.get("backlog", 8),
+                    "fill_connections": params.get("fill_connections", 0),
+                    "endpoints": [f"127.0.0.1:{port}"],
+                    "alive": True,
+                }
+            )
         if url.endswith("/scenarios/status"):
             return _Resp({})
         if url.endswith("/scenarios"):
@@ -226,3 +243,190 @@ def test_demo_exit_during_inspection(client, fake_proc, fake_sample, monkeypatch
 def test_demo_cleanup_and_status(client, fake_sample):
     assert client.delete("/demo/cleanup").status_code == 200
     assert client.get("/demo/status").status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# 监听队列溢出诊断 API
+# --------------------------------------------------------------------------- #
+def _listen_row(slot, local, inode, rx_queue, tx_queue=0):
+    return tcp_row(
+        slot, local, "0.0.0.0:0", LISTEN, inode,
+        uid=0, tx_queue=tx_queue, rx_queue=rx_queue,
+    )
+
+
+def test_listen_diag_validation_bad_endpoint(client):
+    resp = client.post(
+        "/api/v1/listen-queue/diagnose",
+        json={
+            "representative_pid": 101,
+            "backup_pid": 202,
+            "endpoints": ["not-an-endpoint"],
+            "interval_seconds": 0,
+        },
+    )
+    assert resp.status_code == 422
+
+
+def test_listen_diag_validation_backup_equals_rep(client):
+    resp = client.post(
+        "/api/v1/listen-queue/diagnose",
+        json={
+            "representative_pid": 101,
+            "backup_pid": 101,
+            "endpoints": ["127.0.0.1:8080"],
+            "interval_seconds": 0,
+        },
+    )
+    assert resp.status_code == 422
+
+
+def test_listen_diag_not_evaluable_when_rep_missing(client, fake_proc):
+    resp = client.post(
+        "/api/v1/listen-queue/diagnose",
+        json={
+            "representative_pid": 999,
+            "backup_pid": None,
+            "endpoints": ["127.0.0.1:8080"],
+            "interval_seconds": 0,
+        },
+    )
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert detail["status"] == "not_evaluable"
+    assert detail["representative_pid"] == 999
+
+
+def test_listen_diag_endpoint_end_to_end(client, fake_proc):
+    row = _listen_row(0, "127.0.0.1:8080", 77001, rx_queue=2)
+    fake_proc.add_pid(
+        101, comm="listener", starttime=11, netns=4026530000,
+        tcp_rows=[row], listen_overflows=5,
+    )
+    resp = client.post(
+        "/api/v1/listen-queue/diagnose",
+        json={
+            "representative_pid": 101,
+            "backup_pid": None,
+            "endpoints": ["127.0.0.1:8080"],
+            "interval_seconds": 0,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "evaluated"
+    assert body["round_count"] == 3
+    assert body["starting_namespace"]["inode"] == 4026530000
+    # 三轮计数器都有效 -> 两个区间都可计算，增量为 0
+    intervals = body["listen_overflows"]["intervals"]
+    assert [i["status"] for i in intervals] == ["ok", "ok"]
+    assert [i["delta"] for i in intervals] == [0, 0]
+    socket_entry = body["listen_sockets"][0]
+    assert socket_entry["inode"] == 77001
+    assert [r["rx_queue"] for r in socket_entry["rx_queue_by_round"]] == [2, 2, 2]
+
+
+def test_listen_diag_backup_failover_reported(client, fake_proc):
+    """代表 PID 缺 netstat 项：备用 PID 同命名空间补采，来源 PID 体现在报告里。"""
+    fake_proc.add_pid(
+        101, comm="listener", starttime=11, netns=4026530000,
+        tcp_rows=[_listen_row(0, "127.0.0.1:8080", 77002, rx_queue=1)],
+        listen_overflows=None,
+    )
+    fake_proc.add_pid(
+        202, comm="backup", starttime=22, netns=4026530000,
+        tcp_rows=[_listen_row(0, "127.0.0.1:8080", 77002, rx_queue=1)],
+        listen_overflows=8,
+    )
+    resp = client.post(
+        "/api/v1/listen-queue/diagnose",
+        json={
+            "representative_pid": 101,
+            "backup_pid": 202,
+            "endpoints": ["127.0.0.1:8080"],
+            "interval_seconds": 0,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    for rnd in body["rounds"]:
+        assert rnd["sources"]["listen_overflows_pid"] == 202
+        assert rnd["sources"]["listen_tables_pid"] == 101
+    assert body["listen_overflows"]["round_values"][0]["source_pid"] == 202
+
+
+def test_demo_listen_queue(client, fake_proc, fake_sample):
+    # sample 场景返回 920/921，需要在假 proc 中就绪
+    row = _listen_row(0, "127.0.0.1:9100", 77003, rx_queue=3)
+    fake_proc.add_pid(
+        920, comm="listener", starttime=11, netns=4026530000,
+        tcp_rows=[row], listen_overflows=1,
+    )
+    fake_proc.add_pid(
+        921, comm="backup", starttime=22, netns=4026530000,
+        tcp_rows=[row], listen_overflows=1,
+    )
+    resp = client.post(
+        "/demo/run-listen-queue-diag",
+        json={"interval_seconds": 0, "backlog": 8, "fill_connections": 0},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["scenario"]["representative_pid"] == 920
+    assert body["diagnosis"]["listen_sockets"][0]["rx_queue_by_round"][0]["rx_queue"] == 3
+
+
+def test_demo_listen_queue_not_evaluable(client, fake_proc, fake_sample):
+    """场景拉起后代表 PID 却无法确认（极端竞争）：演示端点同样返回 409。"""
+    # 故意不创建 920/921 的 proc 条目
+    resp = client.post(
+        "/demo/run-listen-queue-diag",
+        json={"interval_seconds": 0},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["status"] == "not_evaluable"
+    assert "scenario" in resp.json()["detail"]
+
+
+def test_listen_diag_runs_in_threadpool(client, fake_proc, monkeypatch):
+    """长间隔诊断期间事件循环仍能立刻响应 /health。"""
+    import threading
+
+    fake_proc.add_pid(
+        101, netns=4026530000, starttime=1,
+        tcp_rows=[_listen_row(0, "127.0.0.1:8080", 77004, 0)],
+        listen_overflows=0,
+    )
+    latencies = []
+
+    def run_diag():
+        start = time.monotonic()
+        resp = client.post(
+            "/api/v1/listen-queue/diagnose",
+            json={
+                "representative_pid": 101,
+                "endpoints": ["127.0.0.1:8080"],
+                "interval_seconds": 1,
+            },
+        )
+        latencies.append(time.monotonic() - start)
+        assert resp.status_code == 200
+
+    worker = threading.Thread(target=run_diag)
+    worker.start()
+    time.sleep(0.5)
+    health_start = time.monotonic()
+    resp = client.get("/health")
+    health_latency = time.monotonic() - health_start
+    assert resp.status_code == 200
+    worker.join()
+    # 三轮、两次间隔 => 至少 2 秒；health 仍毫秒级
+    assert latencies[0] >= 2.0
+    assert health_latency < 0.5
+
+
+def test_listen_diag_error_class_importable():
+    # 保证 API 层引用的异常类型与核心模块一致
+    from app.listen_diag import ListenDiagError as _Err
+
+    assert _Err is ListenDiagError

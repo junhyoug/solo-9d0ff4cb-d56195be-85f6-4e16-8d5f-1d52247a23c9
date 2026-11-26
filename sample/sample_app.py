@@ -3,7 +3,8 @@
 负责：
 - 启动 closer 端（本地 9000）；
 - 按场景拉起 holder 子进程并管理生命周期；
-- 提供场景状态查询、清理，以及"巡检中退出"的 release 信号。
+- 提供场景状态查询、清理，以及"巡检中退出"的 release 信号；
+- 拉起只 listen 不 accept 的监听队列样例（含同命名空间备用 PID）。
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -23,7 +25,9 @@ from closer import start_closer
 
 STATE_DIR = os.environ.get("SAMPLE_STATE_DIR", "/tmp/sample-state")
 HOLDER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "holder.py")
+LISTENER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "listener.py")
 CLOSER_PORT = int(os.environ.get("CLOSER_PORT", "9000"))
+LISTEN_PORT_BASE = int(os.environ.get("LISTEN_PORT_BASE", "9100"))
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -110,6 +114,68 @@ def _mode_of(scenario: str) -> str:
     }[scenario]
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _spawn_listener(
+    name: str, backlog: int, fill_connections: int, with_backup: bool
+) -> dict:
+    """拉起只 listen 不 accept 的监听样例进程。"""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        os.unlink(_status_path(name))
+    except FileNotFoundError:
+        pass
+
+    port = _free_port()
+    args = [
+        sys.executable,
+        LISTENER_PATH,
+        "--port",
+        str(port),
+        "--backlog",
+        str(backlog),
+        "--fill-connections",
+        str(fill_connections),
+        "--status-file",
+        _status_path(name),
+    ]
+    if with_backup:
+        args.append("--with-backup")
+
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    _processes[name] = proc
+
+    # 监听套接字建立与状态写回通常在几十毫秒内，最多等 5 秒
+    deadline = time.time() + 5
+    status = None
+    while time.time() < deadline:
+        status = _read_status(name)
+        if status is not None and status.get("mode") == "listen-queue":
+            break
+        if proc.poll() is not None:
+            _processes.pop(name, None)
+            raise HTTPException(500, f"listener process exited early (rc={proc.returncode})")
+        time.sleep(0.1)
+    if status is None:
+        raise HTTPException(504, "listener did not report status in time")
+
+    # fill 连接建立需要一点时间，等到 rx_queue 真的被抬高或超时
+    if fill_connections:
+        time.sleep(min(2.0, 0.5 + fill_connections * 0.1))
+
+    _status_cache[name] = status
+    return {"scenario": name, "alive": proc.poll() is None, **status}
+
+
 def _kill(name: str) -> None:
     proc = _processes.pop(name, None)
     if proc is None:
@@ -163,6 +229,19 @@ def release_exit() -> dict:
     status = _read_status("exit-during-inspection") or {}
     _status_cache["exit-during-inspection"] = status
     return {"released": True, "final_status": status}
+
+
+@app.post("/scenarios/listen-queue/setup")
+def setup_listen_queue(
+    backlog: int = 8, fill_connections: int = 0, with_backup: bool = True
+) -> dict:
+    _kill("listen-queue")
+    return _spawn_listener(
+        "listen-queue",
+        backlog=backlog,
+        fill_connections=fill_connections,
+        with_backup=with_backup,
+    )
 
 
 @app.get("/scenarios/status")

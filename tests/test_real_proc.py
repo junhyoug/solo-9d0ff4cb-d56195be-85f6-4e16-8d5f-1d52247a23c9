@@ -5,6 +5,11 @@ from __future__ import annotations
 import os
 
 from app.inspector import ProcInspector, parse_tcp_table, TCP_STATES
+from app.listen_diag import (
+    ListenQueueDiagnoser,
+    parse_listen_overflows,
+    parse_listen_rows,
+)
 
 
 def test_parse_real_proc_net_tcp():
@@ -40,3 +45,38 @@ def test_inspect_self_two_rounds():
     for entry in result.close_wait_connections:
         assert entry["connection"]["state"] == "CLOSE_WAIT"
         assert entry["holders_round2"]  # 至少有持有者
+
+
+def test_parse_real_proc_netstat_listen_overflows():
+    """真实 /proc/net/netstat 必须能解析出非负的 ListenOverflows。"""
+    with open("/proc/net/netstat", "r", encoding="utf-8") as fh:
+        value = parse_listen_overflows(fh.read())
+    assert isinstance(value, int) and value >= 0
+
+
+def test_parse_real_listen_rows():
+    """真实 /proc/net/tcp 的 LISTEN 行解析不抛异常，字段取值合法。"""
+    with open("/proc/net/tcp", "r", encoding="utf-8") as fh:
+        rows = parse_listen_rows(fh.read())
+    for row in rows:
+        assert row.local_port > 0
+        assert row.inode > 0
+        assert row.rx_queue >= 0 and row.tx_queue >= 0
+
+
+def test_diagnose_self_namespace_confirmed():
+    """对当前进程做监听诊断：起始命名空间必须能确认，三轮结构完整。"""
+    report = ListenQueueDiagnoser("/proc").diagnose(
+        representative_pid=os.getpid(),
+        backup_pid=None,
+        endpoints=[],  # 只验证命名空间确认与计数器，不查具体端点
+        interval_seconds=0,
+    )
+    assert report["status"] == "evaluated"
+    assert report["starting_namespace"]["inode"] > 0
+    assert report["round_count"] == 3
+    values = report["listen_overflows"]["round_values"]
+    assert [v["round"] for v in values] == [1, 2, 3]
+    assert all(v["status"] == "ok" and v["value"] is not None for v in values)
+    # 真实计数器单调不减：两个区间都应可计算
+    assert all(i["status"] == "ok" for i in report["listen_overflows"]["intervals"])
